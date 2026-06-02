@@ -49,6 +49,7 @@ public class TcpConnectionHandler implements Runnable {
         String fileName = "unknown";
         String peerIp = socket.getInetAddress().getHostAddress();
         TransferMetadata meta = null;
+        long startMs = System.currentTimeMillis();
         try (ObjectInputStream ois =
                      new ObjectInputStream(new BufferedInputStream(socket.getInputStream()))) {
 
@@ -88,7 +89,10 @@ public class TcpConnectionHandler implements Runnable {
             Path dest = resolveDestination(outputDir, fileName);
             atomicMove(tempFile, dest);
             tempFile = null;
-            Logger.info("TCP received: " + dest.getFileName());
+            long durationMs = System.currentTimeMillis() - startMs;
+            Logger.info("TCP received: " + dest.getFileName()
+                    + " | " + formatSize(meta.getFileSizeBytes())
+                    + " | " + durationMs + " ms | integrity OK");
             fireEvent(new TransferEvent(TransferEvent.Kind.RECV_OK, fileName, peerIp,
                     meta.getProtocol(), meta.getFileSizeBytes(), ""));
 
@@ -103,6 +107,13 @@ public class TcpConnectionHandler implements Runnable {
         } finally {
             try { socket.close(); } catch (IOException ignored) {}
         }
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format("%.1f MB", bytes / (1024.0 * 1024));
+        return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
     }
 
     private static void verifyMd5(Path file, TransferMetadata meta) throws IOException {

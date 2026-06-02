@@ -201,6 +201,7 @@ public class TransferOrchestrator {
 
     private void sendFile(TransferRequest req, PeerAddress peer) throws IOException {
         Protocol proto = req.getProtocol();
+        long startMs = System.currentTimeMillis();
         if (proto == Protocol.TCP) {
             try (TcpSender sender = new TcpSender(peer)) {
                 sender.connect();
@@ -212,6 +213,18 @@ public class TransferOrchestrator {
                     config.getUdpRedundancyPasses(),
                     config.getUdpOverlapRatio()).sendFile(req);
         }
+        long durationMs = System.currentTimeMillis() - startMs;
+        Logger.info("Sent: " + req.getEffectiveFileName()
+                + " | " + formatSize(req.getSourceFile().length())
+                + " | " + durationMs + " ms -> " + peer.getHost()
+                + " [" + proto + "]");
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format("%.1f MB", bytes / (1024.0 * 1024));
+        return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
     }
 
     /**

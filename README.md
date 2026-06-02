@@ -11,16 +11,18 @@ and sent to all configured peers.
 
 | Category | What's included |
 |---|---|
-| **Transport** | TCP (reliable, ordered) and UDP (fast, best-effort) |
+| **Transport** | TCP (reliable, ordered) and UDP (fast, best-effort); run both or one via `--tcp` / `--udp` |
 | **Integrity** | CRC-32 per chunk (UDP) + MD5 whole-file verification (both) |
 | **Compression** | GZIP on TCP transfers (configurable; skips already-compressed types) |
 | **UDP reliability** | Redundancy passes — resend every packet N times |
 | **UDP overlap mode** | Each byte covered by multiple consecutive packets; recovers lost packets without retransmit |
+| **UDP timeout** | Stalled transfers (no progress for 60 s) are automatically discarded and temp files cleaned up |
 | **Rate control** | PrecisionPacer — sub-200 µs accuracy; caps UDP throughput to avoid flooding the NIC |
 | **Folder transfer** | Drop a directory; entire tree sent and reconstructed on the receiver |
 | **Echo prevention** | 30-second cooldown stops a just-received file from being immediately re-sent |
 | **File stability** | Polls file size before sending to detect incomplete writes |
 | **TCP resilience** | 5 connect attempts with 2-second delay between retries |
+| **Duration logging** | Every transfer logs file size and wall-clock duration on both sender and receiver |
 | **Dashboard** | Embedded web dashboard at `http://localhost:8080` with live SSE event feed |
 
 ---
@@ -66,8 +68,14 @@ gradlew.bat build        # Windows
 ```bash
 cp config.properties.example config.properties
 # Edit peers= to point at the other node
-java -jar cli/build/libs/cli-1.0.0-all.jar
+
+java -jar cli/build/libs/cli-1.0.0-all.jar           # both TCP and UDP (default)
+java -jar cli/build/libs/cli-1.0.0-all.jar --tcp     # TCP only
+java -jar cli/build/libs/cli-1.0.0-all.jar --udp     # UDP only
 ```
+
+`--tcp` and `--udp` restrict which receiver starts and which protocol the sender uses.
+With no flag both receivers start and `default.protocol` in `config.properties` controls sends.
 
 Then open **http://localhost:8080** in a browser to see the live transfer dashboard.
 

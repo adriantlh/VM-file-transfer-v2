@@ -8,17 +8,35 @@ For first-time setup see [SETUP.md](SETUP.md).
 ## Starting the node
 
 ```bash
+# Both TCP and UDP receivers (default)
 java -jar cli/build/libs/cli-1.0.0-all.jar
+
+# TCP only — only the TCP receiver starts; all sends use TCP
+java -jar cli/build/libs/cli-1.0.0-all.jar --tcp
+
+# UDP only — only the UDP receiver starts; all sends use UDP
+java -jar cli/build/libs/cli-1.0.0-all.jar --udp
 ```
 
-Expected startup output:
+The `--tcp` and `--udp` flags run each protocol as a fully independent application.
+When neither flag is given, both receivers start and `default.protocol` in
+`config.properties` controls which protocol the sender uses.
+
+Expected startup output (default mode):
 
 ```
 [2026-06-02 14:00:01] INFO  TcpReceiver listening on port 9000
 [2026-06-02 14:00:01] INFO  UdpReceiver listening on port 9001
 [2026-06-02 14:00:01] INFO  FolderWatcher watching: /home/user/file-transfer/inbox
 [2026-06-02 14:00:01] INFO  Dashboard: http://localhost:8080
-[2026-06-02 14:00:01] INFO  Node started — TCP:9000  UDP:9001  watching:/home/user/file-transfer/inbox
+[2026-06-02 14:00:01] INFO  Node started [TCP+UDP] — TCP:9000  UDP:9001  watching:/home/user/file-transfer/inbox
+```
+
+With `--tcp`:
+
+```
+[2026-06-02 14:00:01] INFO  TcpReceiver listening on port 9000
+[2026-06-02 14:00:01] INFO  Node started [TCP only] — TCP:9000  watching:/home/user/file-transfer/inbox
 ```
 
 Open **http://localhost:8080** in a browser to see the live dashboard. The dot in the
@@ -232,6 +250,45 @@ Both protocols verify file integrity automatically:
 
 You do not need to run a separate checksum tool; integrity is verified end-to-end on
 every transfer.
+
+---
+
+## Transfer duration logging
+
+Every completed transfer logs file size and wall-clock duration on both sides:
+
+**Sender:**
+```
+[2026-06-02 14:00:05] INFO  Sent: report.pdf | 2.3 MB | 450 ms -> 192.168.1.2 [TCP]
+```
+
+**Receiver:**
+```
+[2026-06-02 14:00:05] INFO  TCP received: report.pdf | 2.3 MB | 450 ms | integrity OK
+[2026-06-02 14:00:05] INFO  UDP received: archive.zip | 512.0 MB | 8203 ms | integrity OK
+```
+
+Duration is wall-clock time from the moment the connection is accepted (TCP) or metadata
+packet is received (UDP) to when the file is atomically moved to `completed/`.
+
+---
+
+## UDP stalled-transfer timeout
+
+If a UDP transfer stops making progress — because too many packets were lost and the
+file can never become complete — the receiver waits **60 seconds** after the last
+received chunk before giving up. It then:
+
+1. Logs a warning with how many chunks arrived before the timeout.
+2. Closes and deletes the incomplete temp file.
+3. Fires a `RECV_FAIL` event to the dashboard.
+
+```
+[2026-06-02 14:01:05] WARN  UDP transfer timed out: largefile.iso from 192.168.1.1:54321 (5000/8000 chunks received)
+```
+
+To avoid timeouts, increase `udp.redundancy.passes` or `udp.overlap.ratio` in
+`config.properties` before retrying.
 
 ---
 
