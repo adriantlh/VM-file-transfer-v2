@@ -1,0 +1,50 @@
+# ============================================================
+# File Transfer Node — sample configuration
+# Copy this file to config.properties and edit as needed.
+# ============================================================
+
+# TCP port this node listens on for incoming transfers
+node.tcp.port=9000
+
+# UDP port this node listens on for incoming transfers
+node.udp.port=9001
+
+# Comma-separated list of peers: host:tcpPort:udpPort
+# Example for a two-node setup where this is VM A pointing at VM B:
+peers=192.168.1.20:9000:9001
+
+# Protocol used when sending files detected in the inbox (TCP or UDP)
+default.protocol=TCP
+
+# Chunk size for file splitting (bytes). 64 KB is a safe default.
+chunk.size.bytes=65536
+
+# Directory watched for outgoing files
+inbox.dir=./inbox
+
+# Directory where successfully received files are placed
+completed.dir=./completed
+
+# Directory reserved for future use (manual staging)
+outbox.dir=./outbox
+
+# Number of times each UDP packet is transmitted (1 = no redundancy).
+# Set to 2 or 3 on lossy networks to recover from dropped packets without
+# switching to TCP.
+udp.redundancy.passes=1
+
+# UDP send rate cap in Mbps (0 = unlimited). Uses PrecisionPacer with sub-200µs accuracy.
+# Example: 50 limits throughput to 50 Mbps to avoid flooding the NIC.
+udp.rate.mbps=0
+
+# UDP overlap ratio [0.0 – 0.9]. 0.0 = standard (no overlap).
+# 0.5 = each byte is covered by ~2 consecutive packets; recovers any single lost packet
+# in the middle of the stream. Increases bandwidth by 1/(1-ratio).
+udp.overlap.ratio=0.0
+
+# GZIP-compress files before TCP transfer. Useful for text, logs, and source code.
+# Has no effect on already-compressed formats (ZIP, JPEG, MP4, etc.).
+tcp.compression=false
+
+# Port for the web dashboard. Open http://localhost:8080 in a browser to monitor transfers.
+dashboard.port=8080

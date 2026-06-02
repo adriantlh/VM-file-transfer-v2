@@ -1,0 +1,5 @@
+# Normalise line endings to LF in the repo; checkout as native on each OS
+* text=auto
+
+# Keep shell scripts with LF so they run on Linux/macOS without modification
+gradlew text eol=lf
