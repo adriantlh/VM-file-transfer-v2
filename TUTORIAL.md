@@ -885,6 +885,7 @@ public class TcpConnectionHandler implements Runnable {
         String fileName = "unknown";
         String peerIp   = socket.getInetAddress().getHostAddress();
         TransferMetadata meta = null;
+        long startMs = System.currentTimeMillis();
 
         try (ObjectInputStream ois = new ObjectInputStream(
                  new BufferedInputStream(socket.getInputStream()))) {
@@ -941,7 +942,10 @@ public class TcpConnectionHandler implements Runnable {
             atomicMove(tempFile, dest);
             tempFile = null; // null means "successfully moved — don't delete on error"
 
-            Logger.info("TCP received: " + dest.getFileName());
+            long durationMs = System.currentTimeMillis() - startMs;
+            Logger.info("TCP received: " + dest.getFileName()
+                    + " | " + formatSize(meta.getFileSizeBytes())
+                    + " | " + durationMs + " ms | integrity OK");
             fire(TransferEvent.Kind.RECV_OK, fileName, peerIp,
                  meta.getProtocol(), meta.getFileSizeBytes(), "");
 
@@ -962,6 +966,13 @@ public class TcpConnectionHandler implements Runnable {
                       Protocol proto, long size, String detail) {
         if (onEvent != null)
             onEvent.accept(new TransferEvent(kind, fileName, peer, proto, size, detail));
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format("%.1f MB", bytes / (1024.0 * 1024));
+        return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
     }
 
     /**
@@ -1231,6 +1242,9 @@ import java.nio.ByteBuffer;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 
@@ -1239,12 +1253,16 @@ public class UdpReceiver implements Closeable {
     // Max UDP payload: 64 KB data + 16 bytes header
     private static final int MAX_DATAGRAM = 65536 + 16 + 4;
 
+    // Incomplete transfers idle longer than this are discarded.
+    private static final long TRANSFER_TIMEOUT_MS = 60_000;
+
     private final int    port;
     private final Path   outputDir;
     private final Consumer<TransferEvent> onEvent;
 
     private DatagramSocket socket;
     private volatile boolean running = false;
+    private ScheduledExecutorService timeoutScheduler;
 
     // One TransferState per active sender (identified by IP:port)
     private final Map<String, TransferState> activeTransfers = new ConcurrentHashMap<>();
@@ -1262,6 +1280,13 @@ public class UdpReceiver implements Closeable {
     public void listen() throws IOException {
         socket  = new DatagramSocket(port);
         running = true;
+        // Start a background thread that evicts stalled transfers every 10 seconds.
+        timeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "udp-timeout-reaper");
+            t.setDaemon(true);
+            return t;
+        });
+        timeoutScheduler.scheduleAtFixedRate(this::reapStalledTransfers, 10, 10, TimeUnit.SECONDS);
         Logger.info("UdpReceiver listening on port " + port);
 
         byte[] buf = new byte[MAX_DATAGRAM];
@@ -1361,6 +1386,7 @@ public class UdpReceiver implements Closeable {
                 state.raf.seek(offset);
                 state.raf.write(chunkData, 0, chunkLen);
                 state.received.set(seqNum); // mark this chunk as received
+                state.lastActivityMs = System.currentTimeMillis(); // reset idle clock
             } catch (IOException e) {
                 Logger.error("UDP write error seq=" + seqNum, e);
                 return;
@@ -1433,7 +1459,10 @@ public class UdpReceiver implements Closeable {
 
             Path dest = resolveDestination(outputDir, state.meta.getFileName());
             atomicMove(state.tmpFile, dest);
-            Logger.info("UDP received: " + dest.getFileName());
+            long durationMs = System.currentTimeMillis() - state.startTimeMs;
+            Logger.info("UDP received: " + dest.getFileName()
+                    + " | " + formatSize(state.meta.getFileSizeBytes())
+                    + " | " + durationMs + " ms | integrity OK");
             if (onEvent != null) onEvent.accept(new TransferEvent(
                     TransferEvent.Kind.RECV_OK, state.meta.getFileName(),
                     senderKey, state.meta.getProtocol(),
@@ -1469,9 +1498,45 @@ public class UdpReceiver implements Closeable {
             : dest.getParent().resolve(base + ts);
     }
 
+    /**
+     * Called every 10 seconds by timeoutScheduler.
+     * Any transfer that has received no chunks for 60 seconds is considered stalled:
+     * the temp file is deleted and a RECV_FAIL event is fired.
+     */
+    private void reapStalledTransfers() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, TransferState> entry : activeTransfers.entrySet()) {
+            TransferState state = entry.getValue();
+            if (now - state.lastActivityMs > TRANSFER_TIMEOUT_MS) {
+                Logger.warn("UDP transfer timed out: " + state.meta.getFileName()
+                        + " from " + entry.getKey()
+                        + " (" + state.received.cardinality()
+                        + "/" + state.meta.getTotalChunks() + " chunks received)");
+                activeTransfers.remove(entry.getKey(), state);
+                synchronized (state) {
+                    state.complete = true;
+                    try { state.raf.close(); } catch (IOException ignored) {}
+                    try { Files.deleteIfExists(state.tmpFile); } catch (IOException ignored) {}
+                }
+                if (onEvent != null) onEvent.accept(new TransferEvent(
+                        TransferEvent.Kind.RECV_FAIL, state.meta.getFileName(),
+                        entry.getKey(), state.meta.getProtocol(),
+                        0, "Transfer timed out after 60s"));
+            }
+        }
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format("%.1f MB", bytes / (1024.0 * 1024));
+        return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
+    }
+
     @Override
     public void close() throws IOException {
         running = false;
+        if (timeoutScheduler != null) timeoutScheduler.shutdownNow();
         if (socket != null && !socket.isClosed()) socket.close();
     }
 
@@ -1483,14 +1548,18 @@ public class UdpReceiver implements Closeable {
         final TransferMetadata meta;
         final Path             tmpFile;
         final RandomAccessFile raf;
-        final BitSet           received;  // one bit per expected chunk
+        final BitSet           received;   // one bit per expected chunk
+        final long             startTimeMs;
+        volatile long          lastActivityMs;
         volatile boolean       complete = false;
 
         TransferState(TransferMetadata meta, Path tmpFile, RandomAccessFile raf) {
-            this.meta     = meta;
-            this.tmpFile  = tmpFile;
-            this.raf      = raf;
-            this.received = new BitSet(Math.max(meta.getTotalChunks(), 1));
+            this.meta          = meta;
+            this.tmpFile       = tmpFile;
+            this.raf           = raf;
+            this.received      = new BitSet(Math.max(meta.getTotalChunks(), 1));
+            this.startTimeMs   = System.currentTimeMillis();
+            this.lastActivityMs = this.startTimeMs;
         }
     }
 }
@@ -1545,6 +1614,11 @@ public class Config {
 
     public Protocol getDefaultProtocol() {
         return Protocol.valueOf(props.getProperty("default.protocol", "TCP").toUpperCase());
+    }
+
+    /** Called by Main when --tcp or --udp is passed on the command line. */
+    public void overrideDefaultProtocol(Protocol p) {
+        props.setProperty("default.protocol", p.name());
     }
 
     public Path getInboxDir()     { return Paths.get(props.getProperty("inbox.dir",     "./inbox")); }
@@ -2061,7 +2135,9 @@ public class TransferOrchestrator {
     // --- shared helpers ---
 
     private void sendFile(TransferRequest req, PeerAddress peer) throws IOException {
-        if (req.getProtocol() == Protocol.TCP) {
+        Protocol proto = req.getProtocol();
+        long startMs = System.currentTimeMillis();
+        if (proto == Protocol.TCP) {
             try (TcpSender sender = new TcpSender(peer)) {
                 sender.connect();
                 sender.sendFile(req);
@@ -2072,6 +2148,18 @@ public class TransferOrchestrator {
                     config.getUdpRedundancyPasses(),
                     config.getUdpOverlapRatio()).sendFile(req);
         }
+        long durationMs = System.currentTimeMillis() - startMs;
+        Logger.info("Sent: " + req.getEffectiveFileName()
+                + " | " + formatSize(req.getSourceFile().length())
+                + " | " + durationMs + " ms -> " + peer.getHost()
+                + " [" + proto + "]");
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format("%.1f MB", bytes / (1024.0 * 1024));
+        return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
     }
 
     private void moveToCompleted(Path path) {
@@ -2141,7 +2229,17 @@ import java.util.function.Consumer;
 public class Main {
 
     public static void main(String[] args) {
-        // 1. Load config
+        // 1. Parse optional --tcp or --udp flag.
+        //    --tcp  → start only the TCP receiver; all sends use TCP.
+        //    --udp  → start only the UDP receiver; all sends use UDP.
+        //    (none) → start both; default.protocol in config controls sends.
+        Protocol modeProtocol = null;
+        for (String arg : args) {
+            if ("--tcp".equals(arg)) { modeProtocol = Protocol.TCP; break; }
+            if ("--udp".equals(arg)) { modeProtocol = Protocol.UDP; break; }
+        }
+
+        // 2. Load config
         Config config;
         try {
             config = new Config();
@@ -2151,7 +2249,12 @@ public class Main {
             return;
         }
 
-        // 2. Create working directories if they don't exist
+        // Override the protocol so TransferOrchestrator always picks the right one.
+        if (modeProtocol != null) {
+            config.overrideDefaultProtocol(modeProtocol);
+        }
+
+        // 3. Create working directories if they don't exist
         try {
             Files.createDirectories(config.getInboxDir());
             Files.createDirectories(config.getCompletedDir());
@@ -2162,35 +2265,41 @@ public class Main {
             return;
         }
 
-        // 3. Create the dashboard state — all components share this one instance
+        // 4. Create the dashboard state — all components share this one instance
         DashboardState            dashboardState = new DashboardState();
         Consumer<TransferEvent>   onEvent        = dashboardState::addEvent;
 
-        // 4. Start TCP receiver
-        TcpReceiver tcpReceiver = new TcpReceiver(
-                config.getTcpPort(), config.getCompletedDir(), onEvent);
-        Thread tcpThread = new Thread(() -> {
-            try { tcpReceiver.listen(); }
-            catch (IOException e) { Logger.error("TcpReceiver fatal", e); }
-        }, "tcp-receiver");
-        tcpThread.setDaemon(true);
-        tcpThread.start();
+        // 5. Start TCP receiver (skipped in --udp mode)
+        TcpReceiver tcpReceiver = null;
+        if (modeProtocol == null || modeProtocol == Protocol.TCP) {
+            tcpReceiver = new TcpReceiver(config.getTcpPort(), config.getCompletedDir(), onEvent);
+            final TcpReceiver r = tcpReceiver;
+            Thread t = new Thread(() -> {
+                try { r.listen(); }
+                catch (IOException e) { Logger.error("TcpReceiver fatal", e); }
+            }, "tcp-receiver");
+            t.setDaemon(true);
+            t.start();
+        }
 
-        // 5. Start UDP receiver
-        UdpReceiver udpReceiver = new UdpReceiver(
-                config.getUdpPort(), config.getCompletedDir(), onEvent);
-        Thread udpThread = new Thread(() -> {
-            try { udpReceiver.listen(); }
-            catch (IOException e) { Logger.error("UdpReceiver fatal", e); }
-        }, "udp-receiver");
-        udpThread.setDaemon(true);
-        udpThread.start();
+        // 6. Start UDP receiver (skipped in --tcp mode)
+        UdpReceiver udpReceiver = null;
+        if (modeProtocol == null || modeProtocol == Protocol.UDP) {
+            udpReceiver = new UdpReceiver(config.getUdpPort(), config.getCompletedDir(), onEvent);
+            final UdpReceiver r = udpReceiver;
+            Thread t = new Thread(() -> {
+                try { r.listen(); }
+                catch (IOException e) { Logger.error("UdpReceiver fatal", e); }
+            }, "udp-receiver");
+            t.setDaemon(true);
+            t.start();
+        }
 
-        // 6. Start folder watcher
+        // 7. Start folder watcher
         TransferOrchestrator orchestrator = new TransferOrchestrator(config, onEvent);
         new FolderWatcher(config.getInboxDir(), orchestrator::onFileDetected).start();
 
-        // 7. Start web dashboard
+        // 8. Start web dashboard
         WebDashboard dashboard = new WebDashboard(dashboardState, config);
         try {
             dashboard.start();
@@ -2198,24 +2307,33 @@ public class Main {
             Logger.warn("Could not start dashboard: " + e.getMessage());
         }
 
-        Logger.info("Node started — TCP:" + config.getTcpPort()
-                + "  UDP:" + config.getUdpPort()
+        String modeLabel = modeProtocol == null ? "TCP+UDP" : modeProtocol.name() + " only";
+        String portInfo  = "";
+        if (modeProtocol == null || modeProtocol == Protocol.TCP) portInfo += " — TCP:" + config.getTcpPort();
+        if (modeProtocol == null || modeProtocol == Protocol.UDP) portInfo += "  UDP:" + config.getUdpPort();
+        Logger.info("Node started [" + modeLabel + "]" + portInfo
                 + "  watching:" + config.getInboxDir().toAbsolutePath());
 
-        // 8. Register shutdown hook — runs on Ctrl+C or SIGTERM
+        // 9. Register shutdown hook — runs on Ctrl+C or SIGTERM
+        final TcpReceiver finalTcp = tcpReceiver;
+        final UdpReceiver finalUdp = udpReceiver;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Logger.info("Shutting down...");
-            try { tcpReceiver.close(); } catch (IOException e) {
-                Logger.error("Error closing TCP receiver", e);
+            if (finalTcp != null) {
+                try { finalTcp.close(); } catch (IOException e) {
+                    Logger.error("Error closing TCP receiver", e);
+                }
             }
-            try { udpReceiver.close(); } catch (IOException e) {
-                Logger.error("Error closing UDP receiver", e);
+            if (finalUdp != null) {
+                try { finalUdp.close(); } catch (IOException e) {
+                    Logger.error("Error closing UDP receiver", e);
+                }
             }
             orchestrator.shutdown(); // waits up to 30s for in-flight transfers
             dashboard.stop();
         }, "shutdown-hook"));
 
-        // 9. Block main thread forever
+        // 10. Block main thread forever
         // join() on the current thread blocks until it is interrupted.
         // The shutdown hook does the cleanup; main just needs to stay alive.
         try {
@@ -2396,8 +2514,12 @@ cli/build/libs/cli-1.0.0-all.jar
 cp config.properties.example config.properties
 # Set peers=<other_node_ip>:9000:9001
 
-# Run
+# Run (both protocols)
 java -jar cli/build/libs/cli-1.0.0-all.jar
+
+# Or run a single protocol
+java -jar cli/build/libs/cli-1.0.0-all.jar --tcp
+java -jar cli/build/libs/cli-1.0.0-all.jar --udp
 
 # Open the dashboard
 open http://localhost:8080

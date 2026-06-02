@@ -86,13 +86,23 @@ telnet <NODE_B_IP> 9000
 ## Step 5 — Start both nodes
 
 ```bash
+# Run both TCP and UDP (default — uses default.protocol from config.properties)
 java -jar cli/build/libs/cli-1.0.0-all.jar
+
+# TCP only — only the TCP receiver starts; sender always uses TCP
+java -jar cli/build/libs/cli-1.0.0-all.jar --tcp
+
+# UDP only — only the UDP receiver starts; sender always uses UDP
+java -jar cli/build/libs/cli-1.0.0-all.jar --udp
 ```
+
+For Part A (TCP) use `--tcp` on both nodes. For Part B (UDP) use `--udp` on both nodes.
+This keeps each application cleanly separate.
 
 On startup each node:
 
 1. Creates `inbox/`, `outbox/`, and `completed/` if they do not exist.
-2. Starts listening on the configured TCP and UDP ports.
+2. Starts listening on the configured TCP port, UDP port, or both (depending on the flag).
 3. Starts watching `inbox/` for new files and directories.
 4. Starts the web dashboard (default `http://localhost:8080`).
 
@@ -182,6 +192,12 @@ the firewall allows inbound TCP on 9000.
 **UDP transfer completes but file is empty or truncated**
 → The metadata packet (sequence −1) was lost so the receiver never allocated the transfer
 state. Increase `udp.redundancy.passes=3` so the metadata is sent multiple times.
+
+**UDP transfer never appears in `completed/`**
+→ Packets were lost and the transfer stalled. The receiver automatically discards and
+cleans up any UDP transfer that makes no progress for 60 seconds — you will see a
+`WARN UDP transfer timed out` line in the log. Increase `udp.redundancy.passes` or
+`udp.overlap.ratio` and retry.
 
 **Dashboard not loading**
 → Check that port 8080 is not in use by another process. Change `dashboard.port` in

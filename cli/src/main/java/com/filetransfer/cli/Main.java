@@ -1,17 +1,25 @@
 package com.filetransfer.cli;
 
 import com.filetransfer.core.Logger;
+import com.filetransfer.core.Protocol;
+import com.filetransfer.core.TransferEvent;
 import com.filetransfer.tcp.TcpReceiver;
 import com.filetransfer.udp.UdpReceiver;
 
 import java.io.IOException;
 import java.nio.file.Files;
-import com.filetransfer.core.TransferEvent;
 import java.util.function.Consumer;
 
 public class Main {
 
     public static void main(String[] args) {
+        // Parse optional --tcp or --udp flag to run a single-protocol mode.
+        Protocol modeProtocol = null;
+        for (String arg : args) {
+            if ("--tcp".equals(arg)) { modeProtocol = Protocol.TCP; break; }
+            if ("--udp".equals(arg)) { modeProtocol = Protocol.UDP; break; }
+        }
+
         Config config;
         try {
             config = new Config();
@@ -19,6 +27,10 @@ public class Main {
             Logger.error("Cannot load config.properties", e);
             System.exit(1);
             return;
+        }
+
+        if (modeProtocol != null) {
+            config.overrideDefaultProtocol(modeProtocol);
         }
 
         // Ensure working directories exist
@@ -36,27 +48,33 @@ public class Main {
         DashboardState dashboardState = new DashboardState();
         Consumer<TransferEvent> onEvent = dashboardState::addEvent;
 
-        // Start TCP receiver
-        TcpReceiver tcpReceiver = new TcpReceiver(config.getTcpPort(),
-                config.getCompletedDir(), onEvent);
-        Thread tcpThread = new Thread(() -> {
-            try { tcpReceiver.listen(); } catch (IOException e) {
-                Logger.error("TcpReceiver fatal error", e);
-            }
-        }, "tcp-receiver");
-        tcpThread.setDaemon(true);
-        tcpThread.start();
+        // Start TCP receiver (unless running in UDP-only mode)
+        TcpReceiver tcpReceiver = null;
+        if (modeProtocol == null || modeProtocol == Protocol.TCP) {
+            tcpReceiver = new TcpReceiver(config.getTcpPort(), config.getCompletedDir(), onEvent);
+            final TcpReceiver r = tcpReceiver;
+            Thread t = new Thread(() -> {
+                try { r.listen(); } catch (IOException e) {
+                    Logger.error("TcpReceiver fatal error", e);
+                }
+            }, "tcp-receiver");
+            t.setDaemon(true);
+            t.start();
+        }
 
-        // Start UDP receiver
-        UdpReceiver udpReceiver = new UdpReceiver(config.getUdpPort(),
-                config.getCompletedDir(), onEvent);
-        Thread udpThread = new Thread(() -> {
-            try { udpReceiver.listen(); } catch (IOException e) {
-                Logger.error("UdpReceiver fatal error", e);
-            }
-        }, "udp-receiver");
-        udpThread.setDaemon(true);
-        udpThread.start();
+        // Start UDP receiver (unless running in TCP-only mode)
+        UdpReceiver udpReceiver = null;
+        if (modeProtocol == null || modeProtocol == Protocol.UDP) {
+            udpReceiver = new UdpReceiver(config.getUdpPort(), config.getCompletedDir(), onEvent);
+            final UdpReceiver r = udpReceiver;
+            Thread t = new Thread(() -> {
+                try { r.listen(); } catch (IOException e) {
+                    Logger.error("UdpReceiver fatal error", e);
+                }
+            }, "udp-receiver");
+            t.setDaemon(true);
+            t.start();
+        }
 
         // Start folder watcher
         TransferOrchestrator orchestrator = new TransferOrchestrator(config, onEvent);
@@ -71,18 +89,27 @@ public class Main {
                     + config.getDashboardPort() + ": " + e.getMessage());
         }
 
-        Logger.info("Node started — TCP:" + config.getTcpPort()
-                + "  UDP:" + config.getUdpPort()
+        String modeLabel = modeProtocol == null ? "TCP+UDP" : modeProtocol.name() + " only";
+        String portInfo = "";
+        if (modeProtocol == null || modeProtocol == Protocol.TCP) portInfo += " — TCP:" + config.getTcpPort();
+        if (modeProtocol == null || modeProtocol == Protocol.UDP) portInfo += "  UDP:" + config.getUdpPort();
+        Logger.info("Node started [" + modeLabel + "]" + portInfo
                 + "  watching:" + config.getInboxDir().toAbsolutePath());
 
         // Graceful shutdown
+        final TcpReceiver finalTcp = tcpReceiver;
+        final UdpReceiver finalUdp = udpReceiver;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Logger.info("Shutting down...");
-            try { tcpReceiver.close(); } catch (IOException e) {
-                Logger.error("Error closing TcpReceiver", e);
+            if (finalTcp != null) {
+                try { finalTcp.close(); } catch (IOException e) {
+                    Logger.error("Error closing TcpReceiver", e);
+                }
             }
-            try { udpReceiver.close(); } catch (IOException e) {
-                Logger.error("Error closing UdpReceiver", e);
+            if (finalUdp != null) {
+                try { finalUdp.close(); } catch (IOException e) {
+                    Logger.error("Error closing UdpReceiver", e);
+                }
             }
             orchestrator.shutdown();
             dashboard.stop();

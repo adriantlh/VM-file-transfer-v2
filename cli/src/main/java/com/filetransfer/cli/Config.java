@@ -58,6 +58,10 @@ public class Config {
         return Protocol.valueOf(props.getProperty("default.protocol", "TCP").toUpperCase());
     }
 
+    public void overrideDefaultProtocol(Protocol p) {
+        props.setProperty("default.protocol", p.name());
+    }
+
     public int getChunkSizeBytes() {
         return Integer.parseInt(props.getProperty("chunk.size.bytes", "65536"));
     }

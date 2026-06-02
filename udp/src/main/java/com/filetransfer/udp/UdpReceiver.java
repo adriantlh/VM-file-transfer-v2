@@ -18,6 +18,9 @@ import java.nio.file.StandardCopyOption;
 import java.util.BitSet;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 
@@ -26,11 +29,15 @@ public class UdpReceiver implements Closeable {
     /** Max UDP payload: 64 KB data + 16 bytes header overhead. */
     private static final int MAX_DATAGRAM = 65536 + 16 + 4;
 
+    /** Incomplete transfers idle longer than this are discarded. */
+    private static final long TRANSFER_TIMEOUT_MS = 60_000;
+
     private final int port;
     private final Path outputDir;
     private final Consumer<TransferEvent> onEvent;
     private DatagramSocket socket;
     private volatile boolean running = false;
+    private ScheduledExecutorService timeoutScheduler;
 
     /**
      * Active transfers keyed on the sender's "ip:port" string.
@@ -56,6 +63,12 @@ public class UdpReceiver implements Closeable {
     public void listen() throws IOException {
         socket = new DatagramSocket(port);
         running = true;
+        timeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "udp-timeout-reaper");
+            t.setDaemon(true);
+            return t;
+        });
+        timeoutScheduler.scheduleAtFixedRate(this::reapStalledTransfers, 10, 10, TimeUnit.SECONDS);
         Logger.info("UdpReceiver listening on port " + port);
 
         byte[] buf = new byte[MAX_DATAGRAM];
@@ -156,6 +169,7 @@ public class UdpReceiver implements Closeable {
                 state.raf.seek(offset);
                 state.raf.write(chunkData, 0, chunkLen);
                 state.received.set(seqNum);
+                state.lastActivityMs = System.currentTimeMillis();
             } catch (IOException e) {
                 Logger.error("UDP write error seq=" + seqNum, e);
                 return;
@@ -216,7 +230,10 @@ public class UdpReceiver implements Closeable {
 
             Path dest = resolveDestination(outputDir, state.meta.getFileName());
             atomicMove(state.tmpFile, dest);
-            Logger.info("UDP received: " + dest.getFileName());
+            long durationMs = System.currentTimeMillis() - state.startTimeMs;
+            Logger.info("UDP received: " + dest.getFileName()
+                    + " | " + formatSize(state.meta.getFileSizeBytes())
+                    + " | " + durationMs + " ms | integrity OK");
             fireEvent(new TransferEvent(TransferEvent.Kind.RECV_OK,
                     state.meta.getFileName(), senderKey,
                     state.meta.getProtocol(), state.meta.getFileSizeBytes(), ""));
@@ -256,9 +273,39 @@ public class UdpReceiver implements Closeable {
         return dest.getParent().resolve(base + ts);
     }
 
+    private void reapStalledTransfers() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, TransferState> entry : activeTransfers.entrySet()) {
+            TransferState state = entry.getValue();
+            if (now - state.lastActivityMs > TRANSFER_TIMEOUT_MS) {
+                Logger.warn("UDP transfer timed out: " + state.meta.getFileName()
+                        + " from " + entry.getKey()
+                        + " (" + state.received.cardinality()
+                        + "/" + state.meta.getTotalChunks() + " chunks received)");
+                activeTransfers.remove(entry.getKey(), state);
+                synchronized (state) {
+                    state.complete = true;
+                    try { state.raf.close(); } catch (IOException ignored) {}
+                    try { Files.deleteIfExists(state.tmpFile); } catch (IOException ignored) {}
+                }
+                fireEvent(new TransferEvent(TransferEvent.Kind.RECV_FAIL,
+                        state.meta.getFileName(), entry.getKey(),
+                        state.meta.getProtocol(), 0, "Transfer timed out after 60s"));
+            }
+        }
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format("%.1f MB", bytes / (1024.0 * 1024));
+        return String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024));
+    }
+
     @Override
     public void close() throws IOException {
         running = false;
+        if (timeoutScheduler != null) timeoutScheduler.shutdownNow();
         if (socket != null && !socket.isClosed()) {
             socket.close();
         }
@@ -271,6 +318,8 @@ public class UdpReceiver implements Closeable {
         final Path tmpFile;
         final RandomAccessFile raf;
         final BitSet received;
+        final long startTimeMs;
+        volatile long lastActivityMs;
         volatile boolean complete = false;
 
         TransferState(TransferMetadata meta, Path tmpFile, RandomAccessFile raf) {
@@ -278,6 +327,8 @@ public class UdpReceiver implements Closeable {
             this.tmpFile = tmpFile;
             this.raf = raf;
             this.received = new BitSet(Math.max(meta.getTotalChunks(), 1));
+            this.startTimeMs = System.currentTimeMillis();
+            this.lastActivityMs = this.startTimeMs;
         }
     }
 }
